@@ -1,0 +1,58 @@
+name: comment-results
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions: {}
+
+# Privileged workflow: no cache restores or saves.
+cache-mode: none
+
+jobs:
+  comment:
+    # ci also runs on pushes and merge queues. Only handle pull requests that passed.
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read         # download the artifact from the ci run
+      pull-requests: write  # post the comment
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: results
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/results
+      - name: Check the PR and comment on the matching revision
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_REPO_ID: ${{ github.event.workflow_run.head_repository.id }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/results/pr-number.txt"
+          [[ -f "$file" && ! -L "$file" ]] || exit 1
+          [[ $(wc -c < "$file") -le 11 ]] || exit 1
+          pr=$(cat "$file")
+          [[ "$pr" =~ ^[1-9][0-9]{0,9}$ ]] || exit 1
+
+          current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr")
+          if ! jq -e --arg sha "$HEAD_SHA" --arg repo "$HEAD_REPO_ID" \
+            --arg branch "$HEAD_BRANCH" '
+              .state == "open" and .head.sha == $sha and
+              (.head.repo.id | tostring) == $repo and .head.ref == $branch
+            ' <<< "$current" >/dev/null; then
+            echo "Skipping a stale or mismatched PR."
+            exit 0
+          fi
+
+          gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" \
+            -f body="CI passed for $HEAD_SHA. [View the run]($RUN_URL)"
